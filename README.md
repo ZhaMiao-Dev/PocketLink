@@ -31,7 +31,7 @@
 | Android build-tools（`aapt2.exe`、`zipalign.exe`、`lib\d8.jar`、`lib\apksigner.jar`、`core-lambda-stubs.jar`） | 35 系列 | `toolchain\android-15\`（脚本固定使用此目录名） |
 | Android 平台 `android.jar` | API 35 | `toolchain\android-35\android.jar` |
 | ZXing core | 3.5.3 | `toolchain\zxing.jar` |
-| org.json（只有 qa 测试需要） | 任意近期版本 | `toolchain\qa-json.jar` |
+| JSON-java / org.json（只有 qa 测试需要） | 20250517（已测试） | `toolchain\qa-json.jar` |
 
 ## 构建步骤
 
@@ -65,7 +65,7 @@ pwsh -File qa\check.ps1
 - [Bouncy Castle](https://www.bouncycastle.org/) C# 版（BouncyCastle.Cryptography 2.6.2），MIT 风格许可证。
 - [ZXing](https://github.com/zxing/zxing) Core 3.5.3，Apache License 2.0。
 - 二维码编码器 `desktop/Qr.cs` 参考 Nayuki 的 QR Code generator 设计。
-- [JSON-java (org.json)](https://github.com/stleary/JSON-java)，只在测试中使用。
+- [JSON-java (org.json)](https://github.com/stleary/JSON-java) 20250517，只在 qa 测试中使用。
 - Android SDK 与 OpenJDK 工具链。
 
 声明全文见 [NOTICE](NOTICE)。本仓库不分发上述二进制依赖。
@@ -78,10 +78,11 @@ SPDX-License-Identifier: GPL-3.0-only
 
 本程序是自由软件：你可以按自由软件基金会发布的 GNU 通用公共许可证第 3 版（仅第 3 版）再分发和修改它。本程序按原样提供，不提供任何担保，包括适销性和特定用途适用性的默示担保。全文见 [LICENSE](LICENSE)。
 
-“随传”“PocketLink”名称和图标不随代码授权，见 [BRANDING.md](BRANDING.md)。
+源码及随附的图标等素材都按 GPL-3.0-only 授权。“随传”“PocketLink”名称和标识的品牌权利单独保留，不授予冒充官方的权利，也不对 GPL 附加分发限制，见 [BRANDING.md](BRANDING.md)。
 
 ## 其他文档
 
+- [第三方声明](NOTICE)
 - [隐私说明](PRIVACY.md)
 - [安全策略](SECURITY.md)
 - [更新记录](CHANGELOG.md)

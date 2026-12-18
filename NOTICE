@@ -55,7 +55,7 @@ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWA
    许可证全文见 LICENSES/Apache-2.0.txt。
 
 ------------------------------------------------------------
-4. JSON-java (org.json)
+4. JSON-java (org.json) 20250517
    https://github.com/stleary/JSON-java
    仅用于 qa/ 下的测试，不随程序分发，本仓库不包含其二进制。
    使用时请遵守其发布版本附带的许可证。
