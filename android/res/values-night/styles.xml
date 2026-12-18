@@ -1,0 +1,11 @@
+<resources>
+    <style name="PocketLinkTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#2EC4B4</item>
+        <item name="android:windowBackground">#0E1518</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">#0E1518</item>
+        <item name="android:navigationBarColor">#162126</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
