@@ -62,13 +62,28 @@ pwsh -File qa\check.ps1
 
 ## 第三方致谢
 
-- [Bouncy Castle](https://www.bouncycastle.org/) C# 版（BouncyCastle.Cryptography），MIT 风格许可证。
-- [ZXing](https://github.com/zxing/zxing)，Apache License 2.0。
+- [Bouncy Castle](https://www.bouncycastle.org/) C# 版（BouncyCastle.Cryptography 2.6.2），MIT 风格许可证。
+- [ZXing](https://github.com/zxing/zxing) Core 3.5.3，Apache License 2.0。
+- 二维码编码器 `desktop/Qr.cs` 参考 Nayuki 的 QR Code generator 设计。
 - [JSON-java (org.json)](https://github.com/stleary/JSON-java)，只在测试中使用。
 - Android SDK 与 OpenJDK 工具链。
 
-各依赖按其各自的许可证使用，本仓库不分发这些依赖。
+声明全文见 [NOTICE](NOTICE)。本仓库不分发上述二进制依赖。
 
 ## 许可
 
-本仓库目前没有指定开源许可证。
+Copyright (C) 2026 ZhaMiao-Dev
+
+SPDX-License-Identifier: GPL-3.0-only
+
+本程序是自由软件：你可以按自由软件基金会发布的 GNU 通用公共许可证第 3 版（仅第 3 版）再分发和修改它。本程序按原样提供，不提供任何担保，包括适销性和特定用途适用性的默示担保。全文见 [LICENSE](LICENSE)。
+
+“随传”“PocketLink”名称和图标不随代码授权，见 [BRANDING.md](BRANDING.md)。
+
+## 其他文档
+
+- [隐私说明](PRIVACY.md)
+- [安全策略](SECURITY.md)
+- [更新记录](CHANGELOG.md)
+- [参与贡献](CONTRIBUTING.md)
+- [通信协议](PROTOCOL.md)

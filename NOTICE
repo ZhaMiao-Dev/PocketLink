@@ -1,0 +1,61 @@
+随传 PocketLink
+Copyright (C) 2026 ZhaMiao-Dev
+SPDX-License-Identifier: GPL-3.0-only
+
+本项目代码按 GNU 通用公共许可证第 3 版（仅第 3 版）授权，全文见 LICENSE。
+以下第三方组件按各自许可证使用。
+
+------------------------------------------------------------
+1. QR Code generator（Project Nayuki），MIT License
+   desktop/Qr.cs 的二维码编码器参考其设计。
+
+Copyright © 2026 Project Nayuki. (MIT License)
+[https://www.nayuki.io/page/qr-code-generator-library](https://www.nayuki.io/page/qr-code-generator-library)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+* The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+* The Software is provided "as is", without warranty of any kind, express or
+  implied, including but not limited to the warranties of merchantability,
+  fitness for a particular purpose and noninfringement. In no event shall the
+  authors or copyright holders be liable for any claim, damages or other
+  liability, whether in an action of contract, tort or otherwise, arising from,
+  out of or in connection with the Software or the use or other dealings in the
+  Software.
+
+------------------------------------------------------------
+2. Bouncy Castle C#（BouncyCastle.Cryptography 2.6.2），MIT License
+   Windows 端构建和运行依赖，本仓库不包含其二进制。
+
+Copyright (c) 2000-2025 The Legion of the Bouncy Castle Inc. (https://www.bouncycastle.org).
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sub license, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions: The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of the Software.
+
+**THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
+
+------------------------------------------------------------
+3. ZXing Core 3.5.3，Apache License 2.0
+   https://github.com/zxing/zxing
+   安卓端构建依赖，本仓库不包含其二进制。
+   许可证全文见 LICENSES/Apache-2.0.txt。
+
+------------------------------------------------------------
+4. JSON-java (org.json)
+   https://github.com/stleary/JSON-java
+   仅用于 qa/ 下的测试，不随程序分发，本仓库不包含其二进制。
+   使用时请遵守其发布版本附带的许可证。
