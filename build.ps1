@@ -14,7 +14,7 @@ try{
  New-Item -ItemType Directory -Force -Path "$out\classes","$out\dex","release","keys" | Out-Null
  $java="$jdk\java.exe"
  $src=@(Get-ChildItem android -Recurse -Filter *.java | ForEach-Object FullName)
- $link=@('link','--min-sdk-version','28','--target-sdk-version','35','--version-code','10','--version-name','0.6.0','-I',$jar,'--manifest','android\AndroidManifest.xml','-o',"$out\base.apk",'--java',"$out\classes")
+ $link=@('link','--min-sdk-version','28','--target-sdk-version','35','--version-code','11','--version-name','0.6.1','-I',$jar,'--manifest','android\AndroidManifest.xml','-o',"$out\base.apk",'--java',"$out\classes")
  if(Test-Path android\res){
    Invoke-CompilerStep "$bt\aapt2.exe" @('compile','--dir','android\res','-o',"$out\res.zip")
    $link+="$out\res.zip"

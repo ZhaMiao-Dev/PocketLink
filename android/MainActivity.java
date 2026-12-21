@@ -281,6 +281,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LanNetworkRouter.init(this);
         UiKit.setupEdgeToEdge(this, !UiKit.isDark(this));
         buildUi();
 
@@ -398,6 +399,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (liveInbox != null) {
+            liveInbox.close();
+            liveInbox = null;
+        }
         isForeground = false;
         mainHandler.removeCallbacks(undoExpireRunnable);
         mainHandler.removeCallbacksAndMessages(null);

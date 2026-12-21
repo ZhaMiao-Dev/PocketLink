@@ -143,6 +143,7 @@ public final class AutoSave {
 
     private static void enqueueInternal(Context context, boolean fromServer) {
         final Context app = context.getApplicationContext();
+        LanNetworkRouter.init(app);
         if (fromServer) {
             SCAN_FROM_SERVER.set(true);
         }

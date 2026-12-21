@@ -2,6 +2,13 @@
 
 只记录能从源码和协议文档确认的内容，不标注发布日期。
 
+## 0.6.1
+
+- 安卓：开启 VPN 时，WiFi 重新连通后尽力改走非 VPN 的 WiFi 直连局域网电脑（新增 LanNetworkRouter、LanRoutePolicy）。仅尽力而为，受系统 VPN 策略限制，不保证。
+- 测试：新增 qa/LanRoutePolicyTest.java，纯 Java 路由策略回归测试。
+- Windows：无功能变更，发布包沿用 0.6.0（PocketLink-Windows-0.6.0.zip）。
+- 文档：新增英文 README 与模拟数据截图（docs/，底部加标注留白）；版本说明改为 Windows 0.6.0、安卓 0.6.1；说明源码仓库不含第三方依赖，发行包带 BouncyCastle 与 ZXing。
+
 ## 0.6.0
 
 - Windows：主界面改为聊天流，含文字气泡、图片缩略图、文件卡片、传输状态和右侧预览。

@@ -11,13 +11,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
+import java.net.BindException;
 import java.net.ConnectException;
 import java.net.InetAddress;
+import java.net.NoRouteToHostException;
 import java.net.Proxy;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -26,6 +29,7 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -95,11 +99,80 @@ public final class PocketLinkClient {
         }
     }
 
+    public static final int ROUTE_FAILURE_OTHER = 0;
+    public static final int ROUTE_FAILURE_PRE_CONNECT = 1;
+    public static final int ROUTE_FAILURE_POLICY_BLOCKED = 2;
+
+    /** Result of opening a single-request direct connection (e.g. via a non-VPN WiFi Network). */
+    public static final class OpenedConnection {
+        public final HttpsURLConnection connection;
+        public final Object routeToken;
+        public final boolean sameAsDefault;
+
+        public OpenedConnection(HttpsURLConnection connection, Object routeToken, boolean sameAsDefault) {
+            this.connection = connection;
+            this.routeToken = routeToken;
+            this.sameAsDefault = sameAsDefault;
+        }
+    }
+
+    /**
+     * Pure-Java hook for opening single-request direct connections without binding the process.
+     * Installed by Android runtime (LanNetworkRouter); null falls back to standard Proxy.NO_PROXY.
+     */
+    public interface DirectRouteOpener {
+        OpenedConnection openDirect(URL url, String pairedIp) throws IOException;
+
+        int classifyDirectFailure(Throwable error);
+
+        void onDirectConnectFailed(Object routeToken, String targetIp, Throwable error, int failureClass);
+
+        void onDirectConnectSucceeded(Object routeToken, String targetIp);
+    }
+
+    interface DefaultConnectionFactory {
+        HttpsURLConnection open(URL url) throws IOException;
+    }
+
+    private interface ConnectionConfigurator {
+        void configure(HttpsURLConnection conn) throws IOException;
+    }
+
+    private static final DefaultConnectionFactory SYSTEM_DEFAULT_FACTORY = new DefaultConnectionFactory() {
+        @Override
+        public HttpsURLConnection open(URL url) throws IOException {
+            return (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
+        }
+    };
+
+    private static volatile DirectRouteOpener defaultRouteOpener;
+
+    public static void setDefaultRouteOpener(DirectRouteOpener opener) {
+        defaultRouteOpener = opener;
+    }
+
     private final PairingConfig config;
     private final SSLSocketFactory pinnedSocketFactory;
     private final HostnameVerifier pinnedHostnameVerifier;
+    private final boolean hasRouteOpenerOverride;
+    private final DirectRouteOpener routeOpenerOverride;
+    private final DefaultConnectionFactory defaultConnectionFactory;
 
     public PocketLinkClient(PairingConfig config) throws ApiException {
+        this(config, false, null, SYSTEM_DEFAULT_FACTORY);
+    }
+
+    PocketLinkClient(PairingConfig config, DirectRouteOpener routeOpener, DefaultConnectionFactory defaultFactory)
+            throws ApiException {
+        this(config, true, routeOpener, defaultFactory != null ? defaultFactory : SYSTEM_DEFAULT_FACTORY);
+    }
+
+    private PocketLinkClient(
+            PairingConfig config,
+            boolean hasRouteOpenerOverride,
+            DirectRouteOpener routeOpenerOverride,
+            DefaultConnectionFactory defaultConnectionFactory
+    ) throws ApiException {
         if (config == null) {
             throw new IllegalArgumentException("config is null");
         }
@@ -107,6 +180,9 @@ public final class PocketLinkClient {
             throw new ApiException("非法的私网服务端地址", -1, false, false, null);
         }
         this.config = config;
+        this.hasRouteOpenerOverride = hasRouteOpenerOverride;
+        this.routeOpenerOverride = routeOpenerOverride;
+        this.defaultConnectionFactory = defaultConnectionFactory;
         final byte[] expectedFingerprint = config.getCertSha256Bytes();
 
         try {
@@ -160,8 +236,13 @@ public final class PocketLinkClient {
     public TransferItem.ListResult fetchListWithRevoked() throws ApiException {
         HttpsURLConnection conn = null;
         try {
-            conn = openPinnedConnection("/v1/list", "GET", NORMAL_READ_TIMEOUT_MS);
-            conn.setRequestProperty(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
+            conn = connectPinnedConnection("/v1/list", "GET", NORMAL_READ_TIMEOUT_MS, false, null, null,
+                    new ConnectionConfigurator() {
+                        @Override
+                        public void configure(HttpsURLConnection c) {
+                            c.setRequestProperty(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
+                        }
+                    });
             int code = conn.getResponseCode();
             checkSuccessStatus(code, 200);
             String body = readUtf8Bounded(conn.getInputStream(), 2 * 1024 * 1024);
@@ -184,6 +265,14 @@ public final class PocketLinkClient {
 
     public TransferItem.ListResult waitUpdatesWithRevoked(String afterId, AtomicReference<HttpsURLConnection> activeConnRef)
             throws ApiException {
+        return waitUpdatesWithRevoked(afterId, null, activeConnRef);
+    }
+
+    public TransferItem.ListResult waitUpdatesWithRevoked(
+            String afterId,
+            AtomicBoolean cancelled,
+            AtomicReference<HttpsURLConnection> activeConnRef
+    ) throws ApiException {
         String safeAfter = "";
         if (afterId != null && !afterId.isEmpty()) {
             if (!PairingConfig.isLowerHex(afterId, 32)) {
@@ -194,11 +283,13 @@ public final class PocketLinkClient {
 
         HttpsURLConnection conn = null;
         try {
-            conn = openPinnedConnection("/v1/wait?after=" + safeAfter, "GET", WAIT_READ_TIMEOUT_MS);
-            conn.setRequestProperty(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
-            if (activeConnRef != null) {
-                activeConnRef.set(conn);
-            }
+            conn = connectPinnedConnection("/v1/wait?after=" + safeAfter, "GET", WAIT_READ_TIMEOUT_MS,
+                    false, cancelled, activeConnRef, new ConnectionConfigurator() {
+                        @Override
+                        public void configure(HttpsURLConnection c) {
+                            c.setRequestProperty(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
+                        }
+                    });
             int code = conn.getResponseCode();
             checkSuccessStatus(code, 200);
             String body = readUtf8Bounded(conn.getInputStream(), 2 * 1024 * 1024);
@@ -229,9 +320,14 @@ public final class PocketLinkClient {
         }
         HttpsURLConnection conn = null;
         try {
-            conn = openPinnedConnection("/v1/ack?id=" + id + "&size=" + size, "POST", NORMAL_READ_TIMEOUT_MS);
-            conn.setDoOutput(true);
-            conn.setFixedLengthStreamingMode(0L);
+            conn = connectPinnedConnection("/v1/ack?id=" + id + "&size=" + size, "POST", NORMAL_READ_TIMEOUT_MS,
+                    false, null, null, new ConnectionConfigurator() {
+                        @Override
+                        public void configure(HttpsURLConnection c) {
+                            c.setDoOutput(true);
+                            c.setFixedLengthStreamingMode(0L);
+                        }
+                    });
             try (OutputStream out = conn.getOutputStream()) {
                 out.flush();
             }
@@ -262,7 +358,8 @@ public final class PocketLinkClient {
         long cap = Math.max(1024L, Math.min(maxBytes, 2L * 1024L * 1024L));
         HttpsURLConnection conn = null;
         try {
-            conn = openPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS);
+            conn = connectPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS,
+                    false, null, null, null);
             int code = conn.getResponseCode();
             checkSuccessStatus(code, 200);
             return readUtf8Bounded(conn.getInputStream(), (int) cap);
@@ -303,13 +400,14 @@ public final class PocketLinkClient {
             checkCancelled(cancelled);
             HttpsURLConnection conn = null;
             try {
-                conn = openPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS);
-                if (downloaded > 0L) {
-                    conn.setRequestProperty("Range", "bytes=" + downloaded + "-");
-                }
-                if (activeConnRef != null) {
-                    activeConnRef.set(conn);
-                }
+                final long rangeStart = downloaded;
+                conn = connectPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS,
+                        false, cancelled, activeConnRef, rangeStart > 0L ? new ConnectionConfigurator() {
+                            @Override
+                            public void configure(HttpsURLConnection c) {
+                                c.setRequestProperty("Range", "bytes=" + rangeStart + "-");
+                            }
+                        } : null);
 
                 int code = conn.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -451,13 +549,14 @@ public final class PocketLinkClient {
             checkCancelled(cancelled);
             HttpsURLConnection conn = null;
             try {
-                conn = openPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS);
-                if (downloaded > 0L) {
-                    conn.setRequestProperty("Range", "bytes=" + downloaded + "-");
-                }
-                if (activeConnRef != null) {
-                    activeConnRef.set(conn);
-                }
+                final long rangeStart = downloaded;
+                conn = connectPinnedConnection("/v1/file/" + itemId, "GET", NORMAL_READ_TIMEOUT_MS,
+                        false, cancelled, activeConnRef, rangeStart > 0L ? new ConnectionConfigurator() {
+                            @Override
+                            public void configure(HttpsURLConnection c) {
+                                c.setRequestProperty("Range", "bytes=" + rangeStart + "-");
+                            }
+                        } : null);
 
                 int code = conn.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -613,18 +712,21 @@ public final class PocketLinkClient {
         }
 
         String path = "/v1/upload?kind=" + kind + "&name=" + encodedName;
+        final String contentType = TransferItem.KIND_TEXT.equals(kind)
+                ? "text/plain; charset=utf-8"
+                : "application/octet-stream";
         HttpsURLConnection conn = null;
         try {
-            conn = openPinnedConnection(path, "POST", NORMAL_READ_TIMEOUT_MS);
-            conn.setDoOutput(true);
-            conn.setFixedLengthStreamingMode(contentLength);
-            conn.setRequestProperty("Content-Type",
-                    TransferItem.KIND_TEXT.equals(kind)
-                            ? "text/plain; charset=utf-8"
-                            : "application/octet-stream");
-            if (activeConnRef != null) {
-                activeConnRef.set(conn);
-            }
+            // Only falls back from direct WiFi on definitive pre-connect failures before any body byte is read/sent.
+            conn = connectPinnedConnection(path, "POST", NORMAL_READ_TIMEOUT_MS,
+                    true, cancelled, activeConnRef, new ConnectionConfigurator() {
+                        @Override
+                        public void configure(HttpsURLConnection c) {
+                            c.setDoOutput(true);
+                            c.setFixedLengthStreamingMode(contentLength);
+                            c.setRequestProperty("Content-Type", contentType);
+                        }
+                    });
 
             long sent = 0L;
             try (OutputStream out = conn.getOutputStream()) {
@@ -671,10 +773,105 @@ public final class PocketLinkClient {
         }
     }
 
-    private HttpsURLConnection openPinnedConnection(String pathAndQuery, String method, int readTimeoutMs)
-            throws IOException {
+    private HttpsURLConnection connectPinnedConnection(
+            String pathAndQuery,
+            String method,
+            int readTimeoutMs,
+            boolean uploadRequest,
+            AtomicBoolean cancelled,
+            AtomicReference<HttpsURLConnection> activeConnRef,
+            ConnectionConfigurator configurator
+    ) throws IOException {
+        checkCancelled(cancelled);
         URL url = new URL("https", config.getIp(), config.getPort(), pathAndQuery);
-        HttpsURLConnection conn = (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
+        DirectRouteOpener opener = hasRouteOpenerOverride ? routeOpenerOverride : defaultRouteOpener;
+
+        if (opener != null) {
+            OpenedConnection direct = null;
+            try {
+                direct = opener.openDirect(url, config.getIp());
+            } catch (IOException | SecurityException | IllegalArgumentException e) {
+                checkCancelled(cancelled);
+                if (isCertFailure(e)) {
+                    throw asIoException(e);
+                }
+                int cls = safeClassifyFailure(opener, e);
+                safeNotifyFailed(opener, null, config.getIp(), e, cls);
+            }
+
+            if (direct != null && direct.connection != null) {
+                HttpsURLConnection conn = direct.connection;
+                boolean succeeded = false;
+                try {
+                    configureBaseConnection(conn, method, readTimeoutMs);
+                    if (configurator != null) {
+                        configurator.configure(conn);
+                    }
+                    if (activeConnRef != null) {
+                        activeConnRef.set(conn);
+                    }
+                    checkCancelled(cancelled);
+                    conn.connect();
+                    checkCancelled(cancelled);
+                    safeNotifySucceeded(opener, direct.routeToken, config.getIp());
+                    succeeded = true;
+                    return conn;
+                } catch (ApiException e) {
+                    throw e;
+                } catch (IOException | SecurityException | IllegalArgumentException e) {
+                    boolean externallyAborted = (activeConnRef != null && activeConnRef.get() != conn);
+                    if ((cancelled != null && cancelled.get()) || externallyAborted) {
+                        throw asIoException(e);
+                    }
+                    if (isCertFailure(e)) {
+                        throw asIoException(e);
+                    }
+                    int cls = safeClassifyFailure(opener, e);
+                    safeNotifyFailed(opener, direct.routeToken, config.getIp(), e, cls);
+                    if (direct.sameAsDefault) {
+                        throw asIoException(e);
+                    }
+                    if (uploadRequest && !isSafeUploadFallbackFailure(e, cls)) {
+                        throw asIoException(e);
+                    }
+                    // Safe to fall back to the default route (Proxy.NO_PROXY).
+                } finally {
+                    if (!succeeded) {
+                        if (activeConnRef != null) {
+                            activeConnRef.compareAndSet(conn, null);
+                        }
+                        disconnectQuietly(conn);
+                    }
+                }
+            }
+        }
+
+        checkCancelled(cancelled);
+        HttpsURLConnection conn = defaultConnectionFactory.open(url);
+        boolean ready = false;
+        try {
+            configureBaseConnection(conn, method, readTimeoutMs);
+            if (configurator != null) {
+                configurator.configure(conn);
+            }
+            if (activeConnRef != null) {
+                activeConnRef.set(conn);
+            }
+            checkCancelled(cancelled);
+            ready = true;
+            return conn;
+        } finally {
+            if (!ready) {
+                if (activeConnRef != null) {
+                    activeConnRef.compareAndSet(conn, null);
+                }
+                disconnectQuietly(conn);
+            }
+        }
+    }
+
+    private void configureBaseConnection(HttpsURLConnection conn, String method, int readTimeoutMs)
+            throws IOException {
         conn.setSSLSocketFactory(pinnedSocketFactory);
         conn.setHostnameVerifier(pinnedHostnameVerifier);
         conn.setInstanceFollowRedirects(false);
@@ -685,7 +882,72 @@ public final class PocketLinkClient {
         // Header is transmitted by HttpsURLConnection strictly after TLS handshake + TrustManager pinning pass.
         conn.setRequestProperty("Authorization", "Bearer " + config.getTokenHex());
         conn.setRequestProperty("Accept", "application/json, */*");
-        return conn;
+    }
+
+    static boolean isSafeUploadFallbackFailure(Throwable error, int failureClass) {
+        if (error == null || isCertFailure(error)) {
+            return false;
+        }
+        if (failureClass == ROUTE_FAILURE_POLICY_BLOCKED || failureClass == ROUTE_FAILURE_PRE_CONNECT) {
+            return true;
+        }
+        Throwable cur = error;
+        while (cur != null) {
+            if (cur instanceof SecurityException
+                    || cur instanceof ConnectException
+                    || cur instanceof NoRouteToHostException
+                    || cur instanceof BindException
+                    || cur instanceof UnknownHostException) {
+                return true;
+            }
+            if (cur instanceof SocketTimeoutException) {
+                String msg = cur.getMessage();
+                if (msg == null || !msg.toLowerCase(Locale.US).contains("read")) {
+                    return true;
+                }
+                return false;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private static int safeClassifyFailure(DirectRouteOpener opener, Throwable error) {
+        try {
+            return opener.classifyDirectFailure(error);
+        } catch (Throwable ignored) {
+            return ROUTE_FAILURE_OTHER;
+        }
+    }
+
+    private static void safeNotifyFailed(
+            DirectRouteOpener opener,
+            Object routeToken,
+            String targetIp,
+            Throwable error,
+            int failureClass
+    ) {
+        try {
+            opener.onDirectConnectFailed(routeToken, targetIp, error, failureClass);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void safeNotifySucceeded(DirectRouteOpener opener, Object routeToken, String targetIp) {
+        try {
+            opener.onDirectConnectSucceeded(routeToken, targetIp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static IOException asIoException(Throwable error) {
+        if (error instanceof IOException) {
+            return (IOException) error;
+        }
+        if (error instanceof SecurityException) {
+            return new IOException("系统网络策略拒绝连接", error);
+        }
+        return new IOException("网络连接异常", error);
     }
 
     private static void validateItemId(String itemId) throws ApiException {

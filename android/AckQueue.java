@@ -21,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -44,6 +45,8 @@ final class AckQueue {
     });
 
     private static final AtomicInteger GENERATION = new AtomicInteger(0);
+    private static final AtomicBoolean FLUSH_QUEUED = new AtomicBoolean(false);
+    private static final AtomicBoolean FLUSH_FORCE = new AtomicBoolean(false);
 
     // Accessed only on EXEC.
     private static boolean loaded = false;
@@ -76,6 +79,7 @@ final class AckQueue {
             return;
         }
         final Context app = context.getApplicationContext();
+        LanNetworkRouter.init(app);
         final String cert = cfg.getCertSha256Hex();
         if (cert == null || cert.isEmpty()) {
             return;
@@ -120,8 +124,17 @@ final class AckQueue {
             return;
         }
         final Context app = context.getApplicationContext();
+        LanNetworkRouter.init(app);
+        if (forceNow) {
+            FLUSH_FORCE.set(true);
+        }
+        if (!FLUSH_QUEUED.compareAndSet(false, true)) {
+            return;
+        }
         final int gen = GENERATION.get();
         EXEC.execute(() -> {
+            FLUSH_QUEUED.set(false);
+            boolean force = FLUSH_FORCE.getAndSet(false);
             if (gen != GENERATION.get()) {
                 return;
             }
@@ -137,18 +150,20 @@ final class AckQueue {
             if (PENDING.isEmpty()) {
                 return;
             }
-            if (forceNow) {
+            if (force) {
                 for (PendingAck p : PENDING.values()) {
                     p.nextAt = 0L;
                 }
             }
-            drain(app, gen, forceNow);
+            drain(app, gen, force);
         });
     }
 
     /** Clears all queued and acknowledged receipts (called on unpair or switching to another PC). */
     static void reset(Context context) {
         GENERATION.incrementAndGet();
+        FLUSH_FORCE.set(false);
+        FLUSH_QUEUED.set(false);
         if (context == null) {
             return;
         }

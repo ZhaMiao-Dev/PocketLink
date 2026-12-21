@@ -10,9 +10,6 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Icon;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.IBinder;
 
@@ -53,11 +50,13 @@ public final class WatchService extends Service {
     private final Object sleepLock = new Object();
     private final AtomicReference<HttpsURLConnection> activeConnRef = new AtomicReference<>(null);
     private final AtomicReference<AtomicBoolean> workerStopRef = new AtomicReference<>(new AtomicBoolean(true));
+    private final AtomicBoolean forceQueueCheck = new AtomicBoolean(false);
     private final Random random = new Random();
 
     private Thread workerThread;
     private volatile boolean networkWoke = false;
-    private ConnectivityManager.NetworkCallback networkCallback;
+    private LanRoutePolicy.Debouncer reconnectDebouncer;
+    private LanNetworkRouter.NetworkChangeListener networkListener;
     private Icon cachedSmallIcon;
 
     public static boolean isRunning() {
@@ -87,6 +86,7 @@ public final class WatchService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        LanNetworkRouter.init(this);
         ensureNotificationChannels();
         Bitmap iconBmp = UiKit.createNotificationIconBitmap(this);
         cachedSmallIcon = Icon.createWithBitmap(iconBmp);
@@ -168,12 +168,7 @@ public final class WatchService extends Service {
         unregisterNetworkWatcher();
         final HttpsURLConnection conn = activeConnRef.getAndSet(null);
         if (conn != null) {
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    PocketLinkClient.disconnectQuietly(conn);
-                }
-            }, "WatchStop").start();
+            LanNetworkRouter.disconnectAsync(conn);
         }
 
         synchronized (sleepLock) {
@@ -227,7 +222,7 @@ public final class WatchService extends Service {
             synchronized (sleepLock) {
                 networkWoke = false;
             }
-            if (!isNetworkConnected()) {
+            if (!isNetworkConnected(config.getIp())) {
                 updateStatusNotification("网络已断开，等待网络恢复");
                 long delay = BACKOFF_MS[Math.min(backoffIdx, BACKOFF_MS.length - 1)];
                 boolean woke = waitWithBackoff(delay, myStop);
@@ -245,7 +240,7 @@ public final class WatchService extends Service {
                 PocketLinkClient client = new PocketLinkClient(config);
                 updateStatusNotification("正在等待电脑端新内容");
 
-                TransferItem.ListResult resp = client.waitUpdatesWithRevoked(lastSeenId, activeConnRef);
+                TransferItem.ListResult resp = client.waitUpdatesWithRevoked(lastSeenId, myStop, activeConnRef);
                 if (myStop.get()) {
                     break;
                 }
@@ -285,6 +280,7 @@ public final class WatchService extends Service {
                     AutoSave.enqueueFromServer(this);
                     AckQueue.flush(this, false);
                     lastQueueCheck = android.os.SystemClock.elapsedRealtime();
+                    forceQueueCheck.set(false);
 
                     boolean genuinelyNewTop = !newTopId.isEmpty()
                             && !newTopId.equals(currentKnown)
@@ -300,7 +296,8 @@ public final class WatchService extends Service {
                     broadcastItemsUpdated(newlyRevoked);
                 } else {
                     backoffIdx = 0;
-                    if (lastQueueCheck == 0 || android.os.SystemClock.elapsedRealtime() - lastQueueCheck > 60000) {
+                    if (lastQueueCheck == 0 || forceQueueCheck.getAndSet(false)
+                            || android.os.SystemClock.elapsedRealtime() - lastQueueCheck > 60000) {
                         // Retry deferred downloads when connectivity returns, even if the list hasn't changed.
                         AutoSave.enqueueFromServer(this);
                         AckQueue.flush(this, false);
@@ -355,64 +352,79 @@ public final class WatchService extends Service {
         }
     }
 
-    private boolean isNetworkConnected() {
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm == null) {
-            return true;
-        }
-        Network active = cm.getActiveNetwork();
-        if (active == null) {
-            return false;
-        }
-        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-        return caps != null && (
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        );
+    private boolean isNetworkConnected(String targetIp) {
+        LanNetworkRouter router = LanNetworkRouter.get(this);
+        return router == null || router.hasAnyUsableNetwork(targetIp);
     }
 
     private void registerNetworkWatcher() {
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm == null) {
+        unregisterNetworkWatcher();
+        final LanNetworkRouter router = LanNetworkRouter.get(this);
+        if (router == null) {
             return;
         }
-        networkCallback = new ConnectivityManager.NetworkCallback() {
-            @Override
-            public void onAvailable(Network network) {
-                synchronized (sleepLock) {
-                    networkWoke = true;
-                    sleepLock.notifyAll();
+        final LanRoutePolicy.Debouncer debouncer = new LanRoutePolicy.Debouncer(
+                LanRoutePolicy.DEFAULT_DEBOUNCE_MS,
+                LanNetworkRouter.debounceScheduler(),
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        handleDebouncedNetworkSwitch();
+                    }
                 }
-                AckQueue.flush(WatchService.this, true);
-            }
-
+        );
+        LanNetworkRouter.NetworkChangeListener listener = new LanNetworkRouter.NetworkChangeListener() {
             @Override
-            public void onLost(Network network) {
-                if (!isNetworkConnected()) {
-                    updateStatusNotification("网络已断开，等待网络恢复");
+            public void onNetworkTopologyChanged(boolean hasAnyUsableNetwork) {
+                if (!workerStopRef.get().get() && RUNNING.get()) {
+                    debouncer.trigger();
                 }
             }
         };
-        try {
-            cm.registerDefaultNetworkCallback(networkCallback);
-        } catch (Exception ignored) {
-            networkCallback = null;
+        reconnectDebouncer = debouncer;
+        networkListener = listener;
+        router.addListener(listener);
+    }
+
+    private void handleDebouncedNetworkSwitch() {
+        if (workerStopRef.get().get() || !RUNNING.get()) {
+            return;
+        }
+        PairingConfig cfg = LocalStore.loadPairing(WatchService.this);
+        String targetIp = cfg != null ? cfg.getIp() : null;
+        boolean connected = isNetworkConnected(targetIp);
+        synchronized (sleepLock) {
+            networkWoke = true;
+            sleepLock.notifyAll();
+        }
+        HttpsURLConnection conn = activeConnRef.getAndSet(null);
+        if (conn != null) {
+            LanNetworkRouter.disconnectAsync(conn);
+        }
+        if (connected) {
+            forceQueueCheck.set(true);
+            if (cfg != null) {
+                AckQueue.flush(WatchService.this, true);
+                AutoSave.enqueue(WatchService.this);
+            }
+        } else {
+            updateStatusNotification("网络已断开，等待网络恢复");
         }
     }
 
     private void unregisterNetworkWatcher() {
-        ConnectivityManager.NetworkCallback cb = networkCallback;
-        networkCallback = null;
-        if (cb != null) {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                try {
-                    cm.unregisterNetworkCallback(cb);
-                } catch (Exception ignored) {
-                }
+        LanNetworkRouter.NetworkChangeListener listener = networkListener;
+        networkListener = null;
+        LanRoutePolicy.Debouncer debouncer = reconnectDebouncer;
+        reconnectDebouncer = null;
+        if (listener != null) {
+            LanNetworkRouter router = LanNetworkRouter.get(this);
+            if (router != null) {
+                router.removeListener(listener);
             }
+        }
+        if (debouncer != null) {
+            debouncer.close();
         }
     }
 

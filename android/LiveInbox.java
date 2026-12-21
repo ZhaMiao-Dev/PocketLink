@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -14,35 +15,105 @@ import javax.net.ssl.HttpsURLConnection;
 /** Keep the visible inbox current without requiring notification permission. */
 final class LiveInbox {
     private final Context app;
+    private final LanNetworkRouter router;
+    private final Object sleepLock = new Object();
     private final AtomicReference<HttpsURLConnection> connection = new AtomicReference<>();
-    private volatile boolean done;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean forceQueueCheck = new AtomicBoolean(false);
+    private final LanRoutePolicy.Debouncer reconnectDebouncer;
+    private final LanNetworkRouter.NetworkChangeListener networkListener;
+    private boolean networkWoke;
     private final Thread worker = new Thread(this::observe, "PocketLinkVisible");
 
     LiveInbox(Context ctx) {
         app = ctx.getApplicationContext();
+        router = LanNetworkRouter.get(app);
+        reconnectDebouncer = new LanRoutePolicy.Debouncer(
+                LanRoutePolicy.DEFAULT_DEBOUNCE_MS,
+                LanNetworkRouter.debounceScheduler(),
+                this::handleNetworkSwitch
+        );
+        networkListener = hasAny -> {
+            if (!closed.get()) {
+                reconnectDebouncer.trigger();
+            }
+        };
+        if (router != null) {
+            router.addListener(networkListener);
+        }
         worker.start();
     }
 
     void close() {
-        done = true;
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        if (router != null) {
+            router.removeListener(networkListener);
+        }
+        reconnectDebouncer.close();
+        synchronized (sleepLock) {
+            sleepLock.notifyAll();
+        }
         worker.interrupt();
         HttpsURLConnection c = connection.getAndSet(null);
-        if (c != null) new Thread(() -> PocketLinkClient.disconnectQuietly(c), "PocketLinkStop").start();
+        if (c != null) {
+            LanNetworkRouter.disconnectAsync(c);
+        }
+    }
+
+    private void handleNetworkSwitch() {
+        if (closed.get() || WatchService.isRunning()) {
+            return;
+        }
+        synchronized (sleepLock) {
+            networkWoke = true;
+            sleepLock.notifyAll();
+        }
+        HttpsURLConnection c = connection.getAndSet(null);
+        if (c != null) {
+            LanNetworkRouter.disconnectAsync(c);
+        }
+        PairingConfig cfg = LocalStore.loadPairing(app);
+        if (cfg != null && (router == null || router.hasAnyUsableNetwork(cfg.getIp()))) {
+            forceQueueCheck.set(true);
+            AckQueue.flush(app, true);
+            AutoSave.enqueue(app);
+        }
+    }
+
+    private boolean waitForDelay(long delayMs) throws InterruptedException {
+        long end = SystemClock.elapsedRealtime() + delayMs;
+        synchronized (sleepLock) {
+            while (!closed.get() && !networkWoke) {
+                long rem = end - SystemClock.elapsedRealtime();
+                if (rem <= 0L) {
+                    return false;
+                }
+                sleepLock.wait(rem);
+            }
+            boolean woke = networkWoke;
+            networkWoke = false;
+            return woke && !closed.get();
+        }
     }
 
     private void observe() {
         long retry = 1500, checked = 0;
         String lastFp = TransferItem.listFingerprint(LocalStore.loadItems(app));
         String lastCert = "";
-        while (!done) {
+        while (!closed.get()) {
             try {
                 if (WatchService.isRunning()) {
-                    Thread.sleep(1700);
+                    synchronized (sleepLock) {
+                        networkWoke = false;
+                    }
+                    waitForDelay(1700);
                     continue;
                 }
                 PairingConfig cfg = LocalStore.loadPairing(app);
                 if (cfg == null) {
-                    Thread.sleep(1500);
+                    waitForDelay(1500);
                     continue;
                 }
                 String cert = cfg.getCertSha256Hex();
@@ -50,9 +121,13 @@ final class LiveInbox {
                     lastCert = cert;
                     lastFp = TransferItem.listFingerprint(LocalStore.loadItems(app));
                 }
+                synchronized (sleepLock) {
+                    networkWoke = false;
+                }
                 String prev = LocalStore.getLatestItemId(app);
-                TransferItem.ListResult resp = new PocketLinkClient(cfg).waitUpdatesWithRevoked(prev, connection);
-                if (done || WatchService.isRunning()) continue;
+                TransferItem.ListResult resp = new PocketLinkClient(cfg)
+                        .waitUpdatesWithRevoked(prev, closed, connection);
+                if (closed.get() || WatchService.isRunning()) continue;
 
                 PairingConfig current = LocalStore.loadPairing(app);
                 if (current == null || !cert.equals(current.getCertSha256Hex())
@@ -73,8 +148,8 @@ final class LiveInbox {
 
                 if (changed) {
                     if (!LocalStore.saveIfBound(app, cfg, next)) {
-                        Thread.sleep(retry);
-                        retry = Math.min(retry * 2, 20000);
+                        boolean woke = waitForDelay(retry);
+                        retry = woke ? 1500 : Math.min(retry * 2, 20000);
                         continue;
                     }
                     ChatStore.mergeIncoming(app, cert, next, allRevoked, AutoSave.savedChecker(app, cert), true);
@@ -88,10 +163,12 @@ final class LiveInbox {
                     }
                     app.sendBroadcast(bc);
                     checked = 0;
+                    forceQueueCheck.set(false);
                 } else {
                     retry = 1500;
                 }
-                if (checked == 0 || SystemClock.elapsedRealtime() - checked >= 60000) {
+                if (checked == 0 || forceQueueCheck.getAndSet(false)
+                        || SystemClock.elapsedRealtime() - checked >= 60000) {
                     AutoSave.enqueueFromServer(app);
                     AckQueue.flush(app, false);
                     checked = SystemClock.elapsedRealtime();
@@ -99,9 +176,13 @@ final class LiveInbox {
             } catch (InterruptedException stop) {
                 return;
             } catch (Exception offline) {
-                if (done) return;
-                try { Thread.sleep(retry); } catch (InterruptedException stop) { return; }
-                retry = Math.min(retry * 2, 20000);
+                if (closed.get()) return;
+                try {
+                    boolean woke = waitForDelay(retry);
+                    retry = woke ? 1500 : Math.min(retry * 2, 20000);
+                } catch (InterruptedException stop) {
+                    return;
+                }
             }
         }
     }
